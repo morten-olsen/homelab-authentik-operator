@@ -193,6 +193,9 @@ func (f *accessFixture) applicationResponse(w http.ResponseWriter, r *http.Reque
 		if v, ok := patch["meta_description"]; ok {
 			checkTestError(f.t, json.Unmarshal(v, &f.app.Description))
 		}
+		if v, ok := patch["name"]; ok {
+			checkTestError(f.t, json.Unmarshal(v, &f.app.Name))
+		}
 		if v, ok := patch["provider"]; ok {
 			f.app.Provider = 0
 			checkTestError(f.t, json.Unmarshal(v, &f.app.Provider))
@@ -271,6 +274,9 @@ func TestRestartAfterEveryPartialAccessFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				before := f.writes
+				if err := c.ConnectApplication(context.Background(), plan.Slug, plan.Name, plan.ProviderID); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := NewClient(srv.URL, "private", false, "").ReconcileAccess(context.Background(), plan); err != nil {
 					t.Fatal(err)
 				}

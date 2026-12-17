@@ -275,7 +275,8 @@ func (r *AuthentikClientReconciler) reconcileNormal(ctx context.Context, oidcCli
 		log.Info("Created OAuth2 provider", "name", providerName, "pk", provider.GetPk())
 	} else {
 		// Update existing provider
-		provider, err = apiClient.UpdateOAuth2Provider(ctx, provider.GetPk(), providerName, authFlow.GetPk(), invalidationFlow.GetPk(), oidcClient.Spec.RedirectURIs, oidcClient.Spec.ClientType, scopeMappings, oidcClient.Spec.ClientID, subjectMode, grantTypes, oidcClient.Spec.SigningKeyName)
+		var updated bool
+		provider, updated, err = apiClient.UpdateOAuth2Provider(ctx, provider, providerName, authFlow.GetPk(), invalidationFlow.GetPk(), oidcClient.Spec.RedirectURIs, oidcClient.Spec.ClientType, scopeMappings, oidcClient.Spec.ClientID, subjectMode, grantTypes, oidcClient.Spec.SigningKeyName)
 		if err != nil {
 			log.Error(err, "Failed to update OAuth2 provider")
 			r.setCondition(oidcClient, "ProviderReady", metav1.ConditionFalse, "UpdateFailed", err.Error())
@@ -284,7 +285,9 @@ func (r *AuthentikClientReconciler) reconcileNormal(ctx context.Context, oidcCli
 			}
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
-		log.Info("Updated OAuth2 provider", "name", providerName, "pk", provider.GetPk())
+		if updated {
+			log.Info("Updated OAuth2 provider", "name", providerName, "pk", provider.GetPk())
+		}
 	}
 
 	oidcClient.Status.ProviderID = int(provider.GetPk())
@@ -365,14 +368,17 @@ func (r *AuthentikClientReconciler) reconcileApplication(ctx context.Context, oi
 		log.Info("Created application", "slug", appSlug)
 	} else {
 		// Update existing application
-		_, err = apiClient.UpdateApplication(ctx, appSlug, oidcClient.Spec.Name, provider.GetPk())
+		var updated bool
+		_, updated, err = apiClient.UpdateApplication(ctx, app, oidcClient.Spec.Name, provider.GetPk())
 		if err != nil {
 			log.Error(err, "Failed to update application")
 			r.setCondition(oidcClient, "ApplicationReady", metav1.ConditionFalse, "UpdateFailed", err.Error())
 			_ = r.Status().Update(ctx, oidcClient)
 			return err
 		}
-		log.Info("Updated application", "slug", appSlug)
+		if updated {
+			log.Info("Updated application", "slug", appSlug)
+		}
 	}
 	return nil
 }

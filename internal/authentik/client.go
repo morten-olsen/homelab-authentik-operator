@@ -165,8 +165,9 @@ func convertGrantTypes(grantTypes []string) ([]api.GrantTypeEnum, error) {
 	return result, nil
 }
 
-// CreateOAuth2Provider creates a new OAuth2 provider
-func (c *Client) CreateOAuth2Provider(ctx context.Context, name, authFlowUUID, invalidationFlowUUID string, redirectURIs []string, clientType string, propertyMappings []string, clientId string, subjectMode string, grantTypes []string, signingKeyName string) (*api.OAuth2Provider, error) {
+// oauth2ProviderRequest builds the provider the operator wants. It sets only the
+// fields the operator manages; Authentik keeps the rest as they are on update.
+func (c *Client) oauth2ProviderRequest(ctx context.Context, name, authFlowUUID, invalidationFlowUUID string, redirectURIs []string, clientType string, propertyMappings []string, clientId string, subjectMode string, grantTypes []string, signingKeyName string) (*api.OAuth2ProviderRequest, error) {
 	redirectURIRequests := buildRedirectURIs(redirectURIs)
 	req := api.NewOAuth2ProviderRequest(name, authFlowUUID, invalidationFlowUUID, redirectURIRequests)
 
@@ -209,6 +210,15 @@ func (c *Client) CreateOAuth2Provider(ctx context.Context, name, authFlowUUID, i
 
 	// Always set property mappings, even if empty, to ensure proper API behavior
 	req.SetPropertyMappings(propertyMappings)
+	return req, nil
+}
+
+// CreateOAuth2Provider creates a new OAuth2 provider
+func (c *Client) CreateOAuth2Provider(ctx context.Context, name, authFlowUUID, invalidationFlowUUID string, redirectURIs []string, clientType string, propertyMappings []string, clientId string, subjectMode string, grantTypes []string, signingKeyName string) (*api.OAuth2Provider, error) {
+	req, err := c.oauth2ProviderRequest(ctx, name, authFlowUUID, invalidationFlowUUID, redirectURIs, clientType, propertyMappings, clientId, subjectMode, grantTypes, signingKeyName)
+	if err != nil {
+		return nil, err
+	}
 
 	provider, resp, err := c.api.ProvidersAPI.ProvidersOauth2Create(ctx).OAuth2ProviderRequest(*req).Execute()
 	if err != nil {
@@ -252,57 +262,79 @@ func (c *Client) GetOAuth2ProviderByName(ctx context.Context, name string) (*api
 	return nil, nil
 }
 
-// UpdateOAuth2Provider updates an existing OAuth2 provider
-func (c *Client) UpdateOAuth2Provider(ctx context.Context, id int32, name, authFlowUUID, invalidationFlowUUID string, redirectURIs []string, clientType string, propertyMappings []string, clientId string, subjectMode string, grantTypes []string, signingKeyName string) (*api.OAuth2Provider, error) {
-	redirectURIRequests := buildRedirectURIs(redirectURIs)
-	req := api.NewOAuth2ProviderRequest(name, authFlowUUID, invalidationFlowUUID, redirectURIRequests)
-
-	if clientType == "public" {
-		req.SetClientType(api.CLIENTTYPEENUM_PUBLIC)
-	} else {
-		req.SetClientType(api.CLIENTTYPEENUM_CONFIDENTIAL)
-	}
-
-	// Set client ID if provided
-	if clientId != "" {
-		req.SetClientId(clientId)
-	}
-
-	// Set subject mode if provided
-	if subjectMode != "" {
-		subMode, err := api.NewSubModeEnumFromValue(subjectMode)
-		if err != nil {
-			return nil, fmt.Errorf("invalid subject mode: %w", err)
-		}
-		req.SetSubMode(*subMode)
-	}
-
-	convertedGrantTypes, err := convertGrantTypes(grantTypes)
+// UpdateOAuth2Provider brings an existing provider to the wanted state and
+// reports whether it had to write. It writes only when a managed field differs:
+// every write is an Authentik event, each event queues tasks that Authentik keeps
+// in PostgreSQL, and rewriting every unchanged provider on each 30-second resync
+// grew its database to tens of gigabytes.
+func (c *Client) UpdateOAuth2Provider(ctx context.Context, existing *api.OAuth2Provider, name, authFlowUUID, invalidationFlowUUID string, redirectURIs []string, clientType string, propertyMappings []string, clientId string, subjectMode string, grantTypes []string, signingKeyName string) (*api.OAuth2Provider, bool, error) {
+	req, err := c.oauth2ProviderRequest(ctx, name, authFlowUUID, invalidationFlowUUID, redirectURIs, clientType, propertyMappings, clientId, subjectMode, grantTypes, signingKeyName)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	req.SetGrantTypes(convertedGrantTypes)
-
-	if signingKeyName != "" {
-		signingKey, err := c.GetCertificateKeyPairByName(ctx, signingKeyName)
-		if err != nil {
-			return nil, err
-		}
-		if signingKey == nil {
-			return nil, fmt.Errorf("signing key %q not found", signingKeyName)
-		}
-		req.SetSigningKey(signingKey.GetPk())
+	if oauth2ProviderMatches(existing, req) {
+		return existing, false, nil
 	}
 
-	// Always set property mappings, even if empty, to ensure proper API behavior
-	req.SetPropertyMappings(propertyMappings)
-
-	provider, _, err := c.api.ProvidersAPI.ProvidersOauth2Update(ctx, id).OAuth2ProviderRequest(*req).Execute()
+	provider, _, err := c.api.ProvidersAPI.ProvidersOauth2Update(ctx, existing.GetPk()).OAuth2ProviderRequest(*req).Execute()
 	if err != nil {
-		return nil, fmt.Errorf("failed to update OAuth2 provider: %w", err)
+		return nil, false, fmt.Errorf("failed to update OAuth2 provider: %w", err)
 	}
 
-	return provider, nil
+	return provider, true, nil
+}
+
+// oauth2ProviderMatches reports whether a provider already has every field the
+// request sets. Fields the request leaves unset are not compared.
+func oauth2ProviderMatches(existing *api.OAuth2Provider, req *api.OAuth2ProviderRequest) bool {
+	if existing.Name != req.Name || existing.AuthorizationFlow != req.AuthorizationFlow || existing.InvalidationFlow != req.InvalidationFlow {
+		return false
+	}
+	if existing.GetClientType() != req.GetClientType() {
+		return false
+	}
+	if req.ClientId != nil && existing.GetClientId() != req.GetClientId() {
+		return false
+	}
+	if req.SubMode != nil && existing.GetSubMode() != req.GetSubMode() {
+		return false
+	}
+	if req.SigningKey.IsSet() && existing.GetSigningKey() != req.GetSigningKey() {
+		return false
+	}
+	if !sameElements(existing.PropertyMappings, req.PropertyMappings) || !sameElements(existing.GrantTypes, req.GrantTypes) {
+		return false
+	}
+	if len(existing.RedirectUris) != len(req.RedirectUris) {
+		return false
+	}
+	for i, uri := range existing.RedirectUris {
+		wanted := req.RedirectUris[i]
+		// The operator sends no type; Authentik stores those as authorization URIs.
+		if uri.Url != wanted.Url || uri.MatchingMode != wanted.MatchingMode ||
+			(uri.RedirectUriType != nil && *uri.RedirectUriType != api.REDIRECTURITYPEENUM_AUTHORIZATION) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameElements reports whether two lists hold the same elements, in any order.
+func sameElements[T comparable](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[T]int, len(a))
+	for _, v := range a {
+		counts[v]++
+	}
+	for _, v := range b {
+		counts[v]--
+		if counts[v] < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // DeleteOAuth2Provider deletes an OAuth2 provider
@@ -355,18 +387,24 @@ func (c *Client) GetApplicationBySlug(ctx context.Context, slug string) (*api.Ap
 	return nil, nil
 }
 
-// UpdateApplication updates an existing application
-func (c *Client) UpdateApplication(ctx context.Context, slug, name string, providerID int32) (*api.Application, error) {
-	req := api.NewApplicationRequest(name, slug)
+// UpdateApplication brings an existing application to the wanted name, provider
+// and policy mode, and reports whether it had to write. Like providers, it writes
+// only when something differs.
+func (c *Client) UpdateApplication(ctx context.Context, existing *api.Application, name string, providerID int32) (*api.Application, bool, error) {
+	if existing.Name == name && existing.Provider.IsSet() && existing.GetProvider() == providerID &&
+		existing.GetPolicyEngineMode() == api.POLICYENGINEMODE_ANY {
+		return existing, false, nil
+	}
+	req := api.NewApplicationRequest(name, existing.Slug)
 	req.SetProvider(providerID)
 	req.SetPolicyEngineMode(api.POLICYENGINEMODE_ANY)
 
-	app, _, err := c.api.CoreAPI.CoreApplicationsUpdate(ctx, slug).ApplicationRequest(*req).Execute()
+	app, _, err := c.api.CoreAPI.CoreApplicationsUpdate(ctx, existing.Slug).ApplicationRequest(*req).Execute()
 	if err != nil {
-		return nil, fmt.Errorf("failed to update application: %w", err)
+		return nil, false, fmt.Errorf("failed to update application: %w", err)
 	}
 
-	return app, nil
+	return app, true, nil
 }
 
 // DeleteApplication deletes an application
