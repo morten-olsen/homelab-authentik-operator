@@ -202,8 +202,17 @@ func (c *Client) ReconcileAccess(ctx context.Context, plan AccessPlan) (result *
 	app.Mode = accessModeAny
 	return app, nil
 }
+
+// ConnectApplication attaches a provider to an application and names it. It
+// writes only when the name or provider differs: each write is an Authentik
+// event, and events queue tasks Authentik keeps in PostgreSQL.
 func (c *Client) ConnectApplication(ctx context.Context, slug, name string, providerID int32) error {
-	return c.managedRequest(ctx, http.MethodPatch, "core/applications/"+url.PathEscape(slug)+"/", map[string]any{"name": name, "provider": providerID}, nil)
+	path := "core/applications/" + url.PathEscape(slug) + "/"
+	var app AccessApplication
+	if err := c.managedRequest(ctx, http.MethodGet, path, nil, &app); err == nil && app.Name == name && app.Provider == providerID {
+		return nil
+	}
+	return c.managedRequest(ctx, http.MethodPatch, path, map[string]any{"name": name, "provider": providerID}, nil)
 }
 
 func (c *Client) claimAccessApplication(ctx context.Context, plan AccessPlan) (*AccessApplication, error) {
