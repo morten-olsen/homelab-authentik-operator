@@ -8,7 +8,7 @@ image:
   repository: ghcr.io/morten-olsen/homelab-authentik-operator
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
-  tag: ""
+  tag: "@sha256:2dc6527ec88e95b02ae6883a3ef40a9d58f8da0931a947bf40dc14e8fcbf2268"
 
 imagePullSecrets: []
 nameOverride: ""
